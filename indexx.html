@@ -1,0 +1,464 @@
+<!-- ... existing code ... -->
+  <!-- Barra superior de control y telemetría -->
+  <header class="relative z-[80] flex flex-wrap items-center justify-between gap-2 px-3 py-2 border-b border-[#3b090d] bg-[#090607]/95 text-[11px] sm:text-xs tracking-wider">
+    <div id="telemetry" class="flex flex-wrap items-center gap-x-3 gap-y-1 text-[#d9534f]">
+      <span>[SCREENS: <strong id="screen-count" class="text-[#e62e3d]">0 / 5000+</strong>]</span>
+      <span id="ptr-coords">PTR x= 0000 y= 0000</span>
+      <span id="voice-status" class="text-[#6be3e8]">[VOZ: IDLE | TTS+FORMANT]</span>
+      <span id="status-tag" class="text-[#e62e3d] font-bold">[WATCHING]</span>
+    </div>
+
+    <div class="flex flex-wrap items-center gap-1.5 sm:gap-2">
+      <button id="btn-start" class="console-btn">INICIAR</button>
+      <button id="btn-mode" class="console-btn">MODO BRUTAL</button>
+      <button id="btn-spawn" class="console-btn">+ PANTALLAS</button>
+      <button id="btn-cascade" class="console-btn">CASCADA</button>
+      <button id="btn-clear" class="console-btn">LIMPIAR</button>
+      <button id="btn-purge" class="console-btn">PURGAR / REINICIAR</button>
+      <button id="btn-repeat" class="console-btn hidden">REPETIR VOZ</button>
+      <button id="btn-test-chorus" class="console-btn">CORO "INFIEL"</button>
+      <button id="btn-mute" class="console-btn hidden">SILENCIAR</button>
+      <button id="btn-panic-stop" class="console-btn active">DETENER</button>
+    </div>
+  </header>
+<!-- ... existing code ... -->
+      const screenCountEl = document.getElementById("screen-count");
+      const ptrCoordsEl = document.getElementById("ptr-coords");
+      const voiceStatusEl = document.getElementById("voice-status");
+      const statusTagEl = document.getElementById("status-tag");
+      const crashBannerEl = document.getElementById("crash-banner");
+
+      const btnStart = document.getElementById("btn-start");
+      const btnMode = document.getElementById("btn-mode");
+      const btnSpawn = document.getElementById("btn-spawn");
+      const btnCascade = document.getElementById("btn-cascade");
+      const btnClear = document.getElementById("btn-clear");
+      const btnPurge = document.getElementById("btn-purge");
+      const btnRepeat = document.getElementById("btn-repeat");
+      const btnTestChorus = document.getElementById("btn-test-chorus");
+      const btnMute = document.getElementById("btn-mute");
+      const btnPanicStop = document.getElementById("btn-panic-stop");
+<!-- ... existing code ... -->
+      // Audio (Web Audio API + Web Speech API)
+      let audioCtx = null;
+      let droneGain = null;
+      let noiseGain = null;
+      let delayNode = null;
+      let feedbackGain = null;
+      let stereoMerger = null;
+      let chorusBusGain = null;
+      let silenciado = false;
+      let audioActivo = false;
+      let vocesCargadas = [];
+      let activeChorusTimers = [];
+      let ttsKeepAliveTimer = null;
+      let ttsActiveCount = 0;
+      let formantActiveCount = 0;
+
+      function updateVoiceStatus(labelOverride) {
+        if (!voiceStatusEl) return;
+        if (pausedByPanic) {
+          voiceStatusEl.textContent = "[VOZ: PAUSED | TTS+FORMANT]";
+          voiceStatusEl.style.color = "#b85c62";
+          return;
+        }
+        if (silenciado) {
+          voiceStatusEl.textContent = "[VOZ: MUTED | TTS+FORMANT]";
+          voiceStatusEl.style.color = "#8f141a";
+          return;
+        }
+        const layers = [];
+        if (ttsActiveCount > 0) layers.push(`TTSx${ttsActiveCount}`);
+        if (formantActiveCount > 0) layers.push(`FORMANTx${formantActiveCount}`);
+        const stateText = labelOverride || (layers.length ? layers.join("+") : "READY");
+        voiceStatusEl.textContent = `[VOZ: ${stateText} | TTS+FORMANT]`;
+        voiceStatusEl.style.color = layers.length ? "#ff5c6a" : "#6be3e8";
+      }
+
+      function clearChorusTimers() {
+        while (activeChorusTimers.length > 0) {
+          clearTimeout(activeChorusTimers.pop());
+        }
+      }
+<!-- ... existing code ... -->
+        // Eco / feedback granular-like + estéreo para el coro vocal sintetizado
+        delayNode = audioCtx.createDelay(1.4);
+        delayNode.delayTime.setValueAtTime(0.24, audioCtx.currentTime);
+        feedbackGain = audioCtx.createGain();
+        feedbackGain.gain.setValueAtTime(0.52, audioCtx.currentTime);
+        const delayFilter = audioCtx.createBiquadFilter();
+        delayFilter.type = "bandpass";
+        delayFilter.frequency.setValueAtTime(640, audioCtx.currentTime);
+        delayFilter.Q.setValueAtTime(2.8, audioCtx.currentTime);
+
+        const delayL = audioCtx.createDelay(1.4);
+        const delayR = audioCtx.createDelay(1.4);
+        delayL.delayTime.setValueAtTime(0.11, audioCtx.currentTime);
+        delayR.delayTime.setValueAtTime(0.19, audioCtx.currentTime);
+        const panL = audioCtx.createStereoPanner ? audioCtx.createStereoPanner() : null;
+        const panR = audioCtx.createStereoPanner ? audioCtx.createStereoPanner() : null;
+        if (panL) panL.pan.setValueAtTime(-0.78, audioCtx.currentTime);
+        if (panR) panR.pan.setValueAtTime(0.78, audioCtx.currentTime);
+
+        chorusBusGain = audioCtx.createGain();
+        chorusBusGain.gain.setValueAtTime(1.35, audioCtx.currentTime);
+
+        delayNode.connect(delayFilter);
+        delayFilter.connect(feedbackGain);
+        feedbackGain.connect(delayNode);
+        delayFilter.connect(chorusBusGain);
+
+        delayFilter.connect(delayL);
+        delayFilter.connect(delayR);
+        if (panL && panR) {
+          delayL.connect(panL);
+          delayR.connect(panR);
+          panL.connect(chorusBusGain);
+          panR.connect(chorusBusGain);
+        } else {
+          delayL.connect(chorusBusGain);
+          delayR.connect(chorusBusGain);
+        }
+        chorusBusGain.connect(audioCtx.destination);
+        stereoMerger = chorusBusGain;
+<!-- ... existing code ... -->
+      // Sintetizador de formantes graves + sub-bass que imita pulsos vocales en eco
+      function triggerFormantChorusSynth(intensity = 1) {
+        if (!audioCtx || !delayNode || silenciado || pausedByPanic) return;
+        if (audioCtx.state === "suspended") {
+          audioCtx.resume().catch(() => {});
+        }
+        const now = audioCtx.currentTime;
+        // Cadencia silábica de "In-fiel, a-rre-pién-te-te" con formantes vocales y saturación suave
+        const syllabicPlan = [
+          { off: 0.00, dur: 0.22, f1: 360, f2: 1950, amp: 1.15 }, // In
+          { off: 0.22, dur: 0.30, f1: 520, f2: 2150, amp: 1.30 }, // fiel
+          { off: 0.62, dur: 0.20, f1: 680, f2: 1200, amp: 1.00 }, // a
+          { off: 0.84, dur: 0.22, f1: 480, f2: 1450, amp: 1.10 }, // rre
+          { off: 1.08, dur: 0.24, f1: 440, f2: 1850, amp: 1.25 }, // pién
+          { off: 1.34, dur: 0.20, f1: 560, f2: 1650, amp: 1.05 }, // te
+          { off: 1.56, dur: 0.28, f1: 390, f2: 1380, amp: 1.20 }  // te
+        ];
+        const voicePitches = [38, 52, 68, 86, 108];
+
+        // Waveshaper de distorsión demoníaca controlada
+        const shaper = audioCtx.createWaveShaper();
+        const curve = new Float32Array(256);
+        for (let i = 0; i < 256; i++) {
+          const x = (i * 2) / 256 - 1;
+          curve[i] = Math.tanh(x * 3.1);
+        }
+        shaper.curve = curve;
+        shaper.oversample = "2x";
+
+        formantActiveCount += voicePitches.length;
+        updateVoiceStatus();
+
+        voicePitches.forEach((base, idx) => {
+          const osc = audioCtx.createOscillator();
+          const subOsc = audioCtx.createOscillator();
+          osc.type = idx % 2 === 0 ? "sawtooth" : "square";
+          subOsc.type = "triangle";
+
+          const detune = (Math.random() - 0.5) * 34;
+          osc.frequency.setValueAtTime(base + detune, now);
+          subOsc.frequency.setValueAtTime(Math.max(24, base * 0.5), now);
+
+          const formant1 = audioCtx.createBiquadFilter();
+          formant1.type = "bandpass";
+          formant1.Q.setValueAtTime(6.2, now);
+
+          const formant2 = audioCtx.createBiquadFilter();
+          formant2.type = "bandpass";
+          formant2.Q.setValueAtTime(4.2, now);
+
+          const env = audioCtx.createGain();
+          env.gain.setValueAtTime(0.0001, now);
+
+          syllabicPlan.forEach((syl, sIdx) => {
+            const t = now + syl.off + idx * 0.026;
+            const glide = 1 + (sIdx % 3 === 0 ? -0.06 : 0.04);
+            osc.frequency.setTargetAtTime((base + detune) * glide, t, 0.035);
+            formant1.frequency.setTargetAtTime(syl.f1 + idx * 28, t, 0.035);
+            formant2.frequency.setTargetAtTime(syl.f2 + (idx - 2) * 140, t, 0.045);
+
+            const peak = (0.065 * intensity * syl.amp) / (1 + idx * 0.22);
+            env.gain.linearRampToValueAtTime(peak, t + 0.025);
+            env.gain.exponentialRampToValueAtTime(0.0012, t + syl.dur);
+          });
+
+          const pan = audioCtx.createStereoPanner ? audioCtx.createStereoPanner() : null;
+          if (pan) {
+            const spread = ((idx / Math.max(1, voicePitches.length - 1)) * 2 - 1) * 0.85;
+            pan.pan.setValueAtTime(spread, now);
+          }
+
+          osc.connect(formant1);
+          osc.connect(formant2);
+          subOsc.connect(formant1);
+
+          formant1.connect(env);
+          formant2.connect(env);
+          env.connect(shaper);
+
+          if (pan) {
+            shaper.connect(pan);
+            pan.connect(stereoMerger || audioCtx.destination);
+            pan.connect(delayNode);
+          } else {
+            shaper.connect(stereoMerger || audioCtx.destination);
+            shaper.connect(delayNode);
+          }
+
+          const stopAt = now + 2.15;
+          osc.start(now);
+          subOsc.start(now);
+          osc.stop(stopAt);
+          subOsc.stop(stopAt);
+        });
+
+        const releaseTimer = setTimeout(() => {
+          formantActiveCount = Math.max(0, formantActiveCount - voicePitches.length);
+          updateVoiceStatus();
+        }, 2200);
+        activeChorusTimers.push(releaseTimer);
+      }
+<!-- ... existing code ... -->
+      function pickSpanishVoices() {
+        if (!vocesCargadas.length) cargarVoces();
+        const es = vocesCargadas.filter(v => v.lang && v.lang.toLowerCase().startsWith("es"));
+        if (!es.length) return vocesCargadas.length ? [vocesCargadas[0]] : [null];
+        const sorted = [...es].sort((a, b) => {
+          const scoreA = /jorge|alvaro|álvaro|diego|carlos|juan|pablo|raul|raúl|tomas|tomás|enrique|male|grav/i.test(a.name) ? -1 : 1;
+          const scoreB = /jorge|alvaro|álvaro|diego|carlos|juan|pablo|raul|raúl|tomas|tomás|enrique|male|grav/i.test(b.name) ? -1 : 1;
+          return scoreA - scoreB;
+        });
+        return sorted;
+      }
+
+      // Dispara un coro escalonado de "Infiel, arrepiéntete" con distintos niveles graves
+      function speakChorus(cancelExisting = false) {
+        if (silenciado || pausedByPanic) return;
+
+        clearChorusTimers();
+        initAudio();
+        cargarVoces();
+        triggerFormantChorusSynth(brutalMode ? 1.75 : 1.2);
+        triggerStaticBurst(brutalMode ? 0.26 : 0.15, brutalMode ? 0.17 : 0.1);
+        updateVoiceStatus("CHORUS_WAVE");
+
+        stage.classList.add(brutalMode ? "brutal-shake" : "glitch-shake");
+        setTimeout(() => stage.classList.remove("brutal-shake", "glitch-shake"), brutalMode ? 520 : 300);
+
+        if (!("speechSynthesis" in window)) {
+          updateVoiceStatus("FORMANT_ONLY");
+          return;
+        }
+
+        try {
+          if (cancelExisting) {
+            window.speechSynthesis.cancel();
+            ttsActiveCount = 0;
+          }
+          if (window.speechSynthesis.paused) {
+            window.speechSynthesis.resume();
+          }
+        } catch (_e) {}
+
+        const voices = pickSpanishVoices();
+        const layers = brutalMode
+          ? [
+              { pitch: 0.08, rate: 0.58, delay: 0 },
+              { pitch: 0.14, rate: 0.68, delay: 220 },
+              { pitch: 0.22, rate: 0.77, delay: 480 },
+              { pitch: 0.32, rate: 0.85, delay: 780 },
+              { pitch: 0.10, rate: 0.62, delay: 1120 }
+            ]
+          : [
+              { pitch: 0.08, rate: 0.60, delay: 0 },
+              { pitch: 0.14, rate: 0.70, delay: 320 },
+              { pitch: 0.22, rate: 0.79, delay: 680 },
+              { pitch: 0.32, rate: 0.85, delay: 1050 }
+            ];
+
+        // Mantener vivo el motor TTS en navegadores que suspenden colas largas
+        clearInterval(ttsKeepAliveTimer);
+        ttsKeepAliveTimer = setInterval(() => {
+          if (!("speechSynthesis" in window) || silenciado || pausedByPanic) return;
+          try {
+            if (window.speechSynthesis.paused) window.speechSynthesis.resume();
+          } catch (_e) {}
+        }, 450);
+
+        layers.forEach((cfg, idx) => {
+          const timer = setTimeout(() => {
+            if (silenciado || pausedByPanic) return;
+            try {
+              const utter = new SpeechSynthesisUtterance(FRASE);
+              utter.lang = voices[idx % voices.length]?.lang || "es-MX";
+              const v = voices[idx % voices.length];
+              if (v) utter.voice = v;
+              utter.pitch = cfg.pitch;
+              utter.rate = cfg.rate;
+              utter.volume = 1.0;
+
+              utter.onstart = () => {
+                ttsActiveCount++;
+                setDroneLevel(brutalMode ? 0.17 : 0.12);
+                updateVoiceStatus();
+              };
+              utter.onend = () => {
+                ttsActiveCount = Math.max(0, ttsActiveCount - 1);
+                setDroneLevel(brutalMode ? 0.11 : 0.07);
+                updateVoiceStatus();
+              };
+              utter.onerror = () => {
+                ttsActiveCount = Math.max(0, ttsActiveCount - 1);
+                setDroneLevel(brutalMode ? 0.11 : 0.07);
+                updateVoiceStatus("FORMANT_FALLBACK");
+              };
+
+              window.speechSynthesis.speak(utter);
+            } catch (_err) {
+              updateVoiceStatus("FORMANT_FALLBACK");
+            }
+          }, cfg.delay);
+          activeChorusTimers.push(timer);
+        });
+
+        const cleanupTimer = setTimeout(() => {
+          clearInterval(ttsKeepAliveTimer);
+          updateVoiceStatus();
+        }, 4200);
+        activeChorusTimers.push(cleanupTimer);
+      }
+
+      function startAutomationLoops() {
+        clearInterval(chorusTimer);
+        clearInterval(jitterTimer);
+
+        if (pausedByPanic) return;
+
+        // Repetición periódica del coro "Infiel, arrepiéntete" durante la saturación
+        chorusTimer = setInterval(() => {
+          if (audioActivo && !silenciado && !pausedByPanic) {
+            speakChorus(false);
+          }
+        }, brutalMode ? 3200 : 5600);
+<!-- ... existing code ... -->
+      function stopAllPanic(resumeMode = false) {
+        pausedByPanic = !resumeMode;
+        clearInterval(chorusTimer);
+        clearInterval(jitterTimer);
+        clearInterval(ttsKeepAliveTimer);
+        clearTimeout(growthTimeout);
+        clearChorusTimers();
+        ttsActiveCount = 0;
+        formantActiveCount = 0;
+
+        if ("speechSynthesis" in window) {
+          try { window.speechSynthesis.cancel(); } catch (_e) {}
+        }
+
+        if (pausedByPanic) {
+          brutalMode = false;
+          document.body.classList.remove("brutal-active");
+          stage.classList.remove("brutal-shake", "glitch-shake");
+          btnMode.classList.remove("active");
+          btnMode.textContent = "MODO BRUTAL";
+          setDroneLevel(0);
+          btnPanicStop.textContent = "REANUDAR";
+          btnPanicStop.classList.add("active");
+          statusTagEl.textContent = "[PAUSED]";
+          updateVoiceStatus();
+        } else {
+          btnPanicStop.textContent = "DETENER";
+          btnPanicStop.classList.remove("active");
+          setDroneLevel(0.065);
+          startAutomationLoops();
+          scheduleExponentialGrowth();
+          updateVoiceStatus();
+          if (audioActivo && !silenciado) speakChorus(true);
+        }
+      }
+<!-- ... existing code ... -->
+      btnRepeat.addEventListener("click", (e) => {
+        e.stopPropagation();
+        audioActivo = true;
+        pausedByPanic = false;
+        btnPanicStop.textContent = "DETENER";
+        btnPanicStop.classList.remove("active");
+        if (silenciado) {
+          silenciado = false;
+          btnMute.textContent = "SILENCIAR";
+          btnMute.classList.remove("active");
+        }
+        initAudio();
+        startAutomationLoops();
+        speakChorus(true);
+      });
+
+      btnTestChorus.addEventListener("click", (e) => {
+        e.stopPropagation();
+        audioActivo = true;
+        silenciado = false;
+        pausedByPanic = false;
+        btnPanicStop.textContent = "DETENER";
+        btnPanicStop.classList.remove("active");
+        btnStart.classList.add("hidden");
+        btnRepeat.classList.remove("hidden");
+        btnMute.classList.remove("hidden");
+        btnMute.textContent = "SILENCIAR";
+        btnMute.classList.remove("active");
+        initAudio();
+        startAutomationLoops();
+        speakChorus(true);
+      });
+
+      btnMute.addEventListener("click", (e) => {
+        e.stopPropagation();
+        silenciado = !silenciado;
+        if (silenciado) {
+          clearChorusTimers();
+          clearInterval(ttsKeepAliveTimer);
+          ttsActiveCount = 0;
+          if ("speechSynthesis" in window) {
+            try { window.speechSynthesis.cancel(); } catch (_e) {}
+          }
+          setDroneLevel(0);
+          btnMute.textContent = "ACTIVAR AUDIO";
+          btnMute.classList.add("active");
+          updateVoiceStatus();
+        } else {
+          initAudio();
+          setDroneLevel(brutalMode ? 0.11 : 0.065);
+          btnMute.textContent = "SILENCIAR";
+          btnMute.classList.remove("active");
+          speakChorus(true);
+        }
+      });
+<!-- ... existing code ... -->
+      window.addEventListener("keydown", (e) => {
+        if (e.code === "Space") {
+          e.preventDefault();
+          if (!audioActivo) {
+            activateSurveillance();
+          } else {
+            pausedByPanic = false;
+            btnPanicStop.textContent = "DETENER";
+            btnPanicStop.classList.remove("active");
+            startAutomationLoops();
+            speakChorus(true);
+          }
+        }
+      });
+<!-- ... existing code ... -->
+        updateTelemetryCounter();
+        updateVoiceStatus();
+        scheduleExponentialGrowth();
+        requestAnimationFrame(renderLoop);
+      });
+    })();
+  </script>
+</body>
+</html>
